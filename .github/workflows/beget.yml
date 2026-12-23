@@ -1,0 +1,64 @@
+name: Deploy bali to Beget
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: beget-bali
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && vars.BEGET_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: Validate and package bali
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/app"
+          mkdir "$stage"
+          mkdir -p "$stage/public"
+          git ls-files -z | python3 -c '
+          import sys, shutil
+          from pathlib import Path
+          for name in sys.stdin.buffer.read().decode().split(chr(0)):
+              if not name or name.startswith(".") or name in ("CNAME","README.md","LICENSE"): continue
+              p=Path(name)
+              if p.is_symlink() or not p.is_file(): raise SystemExit("Unsafe source")
+              out=Path(sys.argv[1]) / p
+              out.parent.mkdir(parents=True,exist_ok=True)
+              shutil.copyfile(p,out)
+          ' "$stage/public"
+          test -s "$stage/public/index.html"
+          test -s "$stage/public/admin/index.html"
+          grep -Fq 'https://admin.apartcomplexbali.ru/api/leads' "$stage/public/data/site-config.js"
+          node --input-type=module --check < "$stage/public/app.js"
+          tar -C "$stage" -czf "$RUNNER_TEMP/release.tgz" public
+      - name: Publish with a dedicated restricted key
+        env:
+          DEPLOY_KEY: ${{ secrets.BEGET_SITE_KEY }}
+          KNOWN_HOSTS: ${{ secrets.BEGET_KNOWN_HOSTS }}
+          DEPLOY_HOST: ${{ vars.BEGET_HOST }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$DEPLOY_KEY" && -n "$KNOWN_HOSTS" && "$DEPLOY_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]+$ ]]
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -f -- "$dir/key" "$dir/known_hosts"; rmdir "$dir"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$dir/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$dir/known_hosts"
+          unset DEPLOY_KEY KNOWN_HOSTS
+          ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=20 \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$dir/known_hosts" \
+            -i "$dir/key" "deploy-bali@$DEPLOY_HOST" "$GITHUB_SHA" < "$RUNNER_TEMP/release.tgz"
